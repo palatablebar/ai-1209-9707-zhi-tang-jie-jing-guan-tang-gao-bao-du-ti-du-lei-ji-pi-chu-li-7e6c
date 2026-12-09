@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "massecuite-grad"
+version = "0.1.0"
+description = "Vacuum sugar pan massecuite brix and supersaturation micro-batch gradient accumulation and exact shard merge"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+massecuite-grad = "massecuite_grad.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,21 @@
+{
+  "default_rule_version": "pan-seed-v1",
+  "feature_names": [
+    "temp_corrected_brix",
+    "supersaturation_ratio",
+    "crystal_content_pct",
+    "vacuum_kpa"
+  ],
+  "reference_temp_c": 68.0,
+  "brix_temp_coeff": 0.072,
+  "min_scale_floor": 1e-6,
+  "ridge_lambda": "0.02",
+  "base_lr": 0.08,
+  "lr_decay": 0.05,
+  "max_grad_norm": 4.0,
+  "falsegrain_z_limit": 3.5,
+  "tail_soft_z": 2.1,
+  "late_grace_ms": 5000,
+  "micro_batch_size": 8,
+  "sentinels": [-999.0, -9999.0]
+}
