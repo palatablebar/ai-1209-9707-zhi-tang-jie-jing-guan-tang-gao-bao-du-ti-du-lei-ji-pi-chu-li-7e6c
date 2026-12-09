@@ -1,21 +1,59 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import dataclass, asdict
 import json
 import math
+import threading
 from typing import Iterable, Mapping
 
+from massecuite_grad.brix_mask_align.contracts import ShiftScaleMoments
 from massecuite_grad.brix_mask_align.service import BrixMaskAligner
 from massecuite_grad.crystal_merge_core.service import CrystalMergeEngine
 from massecuite_grad.falsegrain_gate.service import FalseGrainGate
 from massecuite_grad.pan_lot_intake.contracts import IntakeWindowPolicy, PanReading
 from massecuite_grad.pan_lot_intake.service import PanLotIngestor
-from massecuite_grad.sugar_rule_wal.contracts import AuditEntry
+from massecuite_grad.sugar_rule_wal.contracts import AuditEntry, RuleProfile
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger, compute_batch_digest
 from massecuite_grad.syrup_grad_sched.contracts import SeedingWeightState
 from massecuite_grad.syrup_grad_sched.service import SyrupGradScheduler
 
 from .contracts import BatchProcessOutcome, ReconciliationReport, RollbackAuditOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class BatchReductionArtifact:
+    """Everything needed to deterministically replay one committed batch later.
+
+    Retained in-process so a later pan retraction can rebuild the exact reduction with
+    the faulty pan masked, without re-parsing or re-windowing raw payloads.
+    """
+
+    batch_id: str
+    rule_version: str
+    committed_revision: int
+    window_start_ms: int
+    window_end_ms: int
+    batch_size: int
+    late_grace_ms: int
+    pad_to_full: bool
+    accepted: tuple[PanReading, ...]
+    moments: ShiftScaleMoments
+    weight_multipliers: dict[str, float]
+    pan_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayReceipt:
+    batch_id: str
+    classification: str  # clean | tainted
+    weights: tuple[float, ...]
+    bias: float
+    step_index: int
+    total_active_weight: float
+    max_parity_diff: float
+    active_pans: tuple[str, ...]
+    ridge_weights: tuple[float, ...]
+    ridge_bias: float
 
 
 class PanCalibrationWorkbench:
@@ -28,11 +66,37 @@ class PanCalibrationWorkbench:
         self.merger = CrystalMergeEngine()
         self.scheduler = SyrupGradScheduler()
         self.gate = FalseGrainGate(self.merger)
+        # Re-entrant so coordinator helpers may invoke workbench primitives under the same guard.
+        self._lock = threading.RLock()
+        self._artifacts: dict[str, BatchReductionArtifact] = {}
 
     def close(self) -> None:
-        self.ledger.close()
+        with self._lock:
+            self.ledger.close()
+
+    def get_artifact(self, batch_id: str) -> BatchReductionArtifact | None:
+        with self._lock:
+            return self._artifacts.get(batch_id)
+
+    def list_artifact_batches(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._artifacts.keys())
 
     def submit_pan_batch(
+        self, *, batch_id: str, raw_records: Iterable[PanReading | Mapping[str, object]],
+        window_start_ms: int, window_end_ms: int, batch_size: int = 8,
+        expected_revision: int | None = None, idempotency_key: str | None = None,
+        rule_version: str | None = None, late_grace_ms: int = 5000, pad_to_full: bool = True,
+    ) -> BatchProcessOutcome:
+        with self._lock:
+            return self._submit_pan_batch_locked(
+                batch_id=batch_id, raw_records=raw_records, window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms, batch_size=batch_size, expected_revision=expected_revision,
+                idempotency_key=idempotency_key, rule_version=rule_version,
+                late_grace_ms=late_grace_ms, pad_to_full=pad_to_full,
+            )
+
+    def _submit_pan_batch_locked(
         self, *, batch_id: str, raw_records: Iterable[PanReading | Mapping[str, object]],
         window_start_ms: int, window_end_ms: int, batch_size: int = 8,
         expected_revision: int | None = None, idempotency_key: str | None = None,
@@ -132,6 +196,15 @@ class PanCalibrationWorkbench:
         )
 
         if not commit_receipt.deduplicated:
+            self._artifacts[batch_id] = BatchReductionArtifact(
+                batch_id=batch_id, rule_version=active_rule.rule_version,
+                committed_revision=commit_receipt.revision,
+                window_start_ms=window_start_ms, window_end_ms=window_end_ms,
+                batch_size=batch_size, late_grace_ms=late_grace_ms, pad_to_full=pad_to_full,
+                accepted=intake.accepted, moments=moments,
+                weight_multipliers=dict(decision.weight_multipliers),
+                pan_ids=tuple(sorted({r.pan_id for r in intake.accepted})),
+            )
             summary_payload = {
                 "accepted_records": reconcile.accepted_records,
                 "rejected_window_records": reconcile.rejected_window_records,
@@ -160,24 +233,128 @@ class PanCalibrationWorkbench:
         self, *, target_version: str, expected_revision: int | None = None,
         retract_pans: Iterable[str] = (), reason: str = "operator_rollback",
     ) -> RollbackAuditOutcome:
-        pre_state = self.ledger.get_active_state()
-        outcome = self.ledger.rollback_to_version(
-            target_version, expected_revision=expected_revision, retract_pans=retract_pans, reason=reason,
-        )
-        audit_id = f"AUD-RB-R{outcome.new_revision}"
-        self.ledger.append_audit_record(AuditEntry(
-            audit_id=audit_id, batch_id="ROLLBACK", rule_version=outcome.restored_version,
-            revision=outcome.new_revision, action="policy_rollback",
-            pre_weights=pre_state.latest_checkpoint.weights, post_weights=outcome.restored_checkpoint.weights,
-            max_parity_diff=0.0, quarantined_pans=(), retracted_pans=outcome.retracted_pans,
-            summary_json=json.dumps({
-                "reason": reason, "frozen_versions": list(outcome.frozen_versions),
-                "frozen_batches": list(outcome.frozen_batches),
-            }, sort_keys=True),
-        ))
-        return RollbackAuditOutcome(
-            audit_id=audit_id, restored_version=outcome.restored_version, new_revision=outcome.new_revision,
-            restored_weights=outcome.restored_checkpoint.weights, restored_bias=outcome.restored_checkpoint.bias,
-            frozen_versions=outcome.frozen_versions, frozen_batches=outcome.frozen_batches,
-            retracted_pans=outcome.retracted_pans,
-        )
+        with self._lock:
+            pre_state = self.ledger.get_active_state()
+            outcome = self.ledger.rollback_to_version(
+                target_version, expected_revision=expected_revision, retract_pans=retract_pans, reason=reason,
+            )
+            audit_id = f"AUD-RB-R{outcome.new_revision}"
+            self.ledger.append_audit_record(AuditEntry(
+                audit_id=audit_id, batch_id="ROLLBACK", rule_version=outcome.restored_version,
+                revision=outcome.new_revision, action="policy_rollback",
+                pre_weights=pre_state.latest_checkpoint.weights, post_weights=outcome.restored_checkpoint.weights,
+                max_parity_diff=0.0, quarantined_pans=(), retracted_pans=outcome.retracted_pans,
+                summary_json=json.dumps({
+                    "reason": reason, "frozen_versions": list(outcome.frozen_versions),
+                    "frozen_batches": list(outcome.frozen_batches),
+                }, sort_keys=True),
+            ))
+            return RollbackAuditOutcome(
+                audit_id=audit_id, restored_version=outcome.restored_version, new_revision=outcome.new_revision,
+                restored_weights=outcome.restored_checkpoint.weights, restored_bias=outcome.restored_checkpoint.bias,
+                frozen_versions=outcome.frozen_versions, frozen_batches=outcome.frozen_batches,
+                retracted_pans=outcome.retracted_pans,
+            )
+
+    def current_weight_state(self) -> SeedingWeightState:
+        """Snapshot the active checkpoint as a gradient scheduler state."""
+        with self._lock:
+            state = self.ledger.get_active_state()
+            ckpt = state.latest_checkpoint
+            return SeedingWeightState(
+                state.active_rule.rule_version, state.active_rule.revision,
+                ckpt.step_index, ckpt.weights, ckpt.bias,
+            )
+
+    def replay_batch_reduction(
+        self,
+        artifact: BatchReductionArtifact,
+        *,
+        weight_state: SeedingWeightState,
+        rule: RuleProfile,
+        retracted_pans: Iterable[str] = (),
+        step_index_override: int | None = None,
+    ) -> ReplayReceipt:
+        """Replay one batch reduction deterministically.
+
+        Clean batches reuse the exact captured moments and gate multipliers, so the replay
+        is bit-identical to the original commit. Tainted batches recompute moments with the
+        retracted pans masked (equivalent to the faulty pan never having sampled), then
+        rebuild shards using the retained gate multipliers with the faulty pans at zero.
+        Padding slots stay zero-weight and can never enter the normal equations.
+
+        ``step_index_override`` forces the LR-schedule step while keeping the carried
+        weights/bias, allowing recovery to replay a batch at its original step position
+        even though the rollback restored an earlier checkpoint.
+        """
+        with self._lock:
+            retracted = {p.strip() for p in retracted_pans if p and p.strip()}
+            tainted = bool(set(artifact.pan_ids) & retracted)
+            classification = "tainted" if tainted else "clean"
+            if step_index_override is not None:
+                weight_state = SeedingWeightState(
+                    weight_state.rule_version, weight_state.revision,
+                    int(step_index_override), weight_state.weights, weight_state.bias,
+                )
+
+            slices = self.ingestor.slice_micro_batches(
+                artifact.accepted, batch_size=artifact.batch_size,
+                pad_to_full=artifact.pad_to_full, window_end_ms=artifact.window_end_ms,
+            )
+            if tainted:
+                moments = self.aligner.compute_moments(
+                    artifact.accepted, rule, retracted_pans=retracted,
+                )
+                multipliers = dict(artifact.weight_multipliers)
+                for pan_id in retracted:
+                    multipliers[pan_id] = 0.0
+            else:
+                moments = artifact.moments
+                multipliers = dict(artifact.weight_multipliers)
+
+            aligned_full = self.aligner.align_batch(
+                artifact.accepted, rule, moments=moments, retracted_pans=retracted,
+            )
+            aligned_slices = self.aligner.align_slices(
+                slices, rule, moments=moments, retracted_pans=retracted,
+            )
+
+            clean_slices = [
+                self.merger.build_shard(
+                    al, shard_id=f"{artifact.batch_id}-recover-{i}", weight_multipliers=multipliers,
+                )
+                for i, al in enumerate(aligned_slices)
+            ]
+            micro_merged = self.merger.merge_shards(
+                clean_slices, merged_id=f"{artifact.batch_id}-recover-micro", rule_version=rule.rule_version,
+            )
+            full_shard = self.merger.build_shard(
+                aligned_full, shard_id=f"{artifact.batch_id}-recover-full", weight_multipliers=multipliers,
+            )
+            micro_ridge = self.merger.solve_ridge(micro_merged, rule)
+            full_ridge = self.merger.solve_ridge(full_shard, rule)
+            ridge_parity = self.gate.check_cross_batch_parity(
+                reference_weights=full_ridge.weights, candidate_weights=micro_ridge.weights,
+                reference_bias=full_ridge.bias, candidate_bias=micro_ridge.bias,
+            )
+
+            next_micro, _ = self.scheduler.step_via_shards(
+                clean_slices, weight_state, rule, merge_engine=self.merger,
+            )
+            next_full, _ = self.scheduler.step_via_shards((full_shard,), weight_state, rule)
+            step_parity = self.gate.check_cross_batch_parity(
+                reference_weights=next_full.weights, candidate_weights=next_micro.weights,
+                reference_bias=next_full.bias, candidate_bias=next_micro.bias,
+            )
+            active_pans = tuple(
+                pan_id for pan_id in artifact.pan_ids
+                if pan_id not in retracted and multipliers.get(pan_id, 1.0) > 0.0
+            )
+            return ReplayReceipt(
+                batch_id=artifact.batch_id, classification=classification,
+                weights=next_micro.weights, bias=next_micro.bias,
+                step_index=next_micro.step_index, total_active_weight=float(micro_merged.total_weight),
+                max_parity_diff=max(ridge_parity.max_abs_diff, step_parity.max_abs_diff),
+                active_pans=active_pans,
+                ridge_weights=micro_ridge.weights, ridge_bias=micro_ridge.bias,
+            )

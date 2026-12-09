@@ -6,7 +6,9 @@
 
 1. 无论原始样本按逐条、微批、整批、乱序还是按罐分片提交，起晶控制正规方程与梯度更新结果保持严格等价；
 2. 补齐槽位与失效传感器读数不对统计矩、正规方程矩阵及梯度累积产生任何泄漏；
-3. 规则版本升级、回滚或迟到罐撤回时，陈旧累积态能够被即时冻结隔离并恢复至可验证检查点。
+3. 规则版本升级、回滚或迟到罐撤回时，陈旧累积态能够被即时冻结隔离并恢复至可验证检查点；
+4. 故障罐撤回后，余下批次的恢复权重必须与故障罐从未报样时严格一致；恢复可分段放行，但每个已释放前缀的权重在后续重放中保持稳定，不反复变化；
+5. 恢复与在线提交并发时，以单调恢复纪元为乐观栅栏：纪元过期的重放结果整体拒绝，绝不部分生效。
 
 ## 2. 模块 DAG 分层
 
@@ -17,9 +19,12 @@
 3. `crystal_merge_core` 将对齐特征转为精确有理数（`Fraction`）与高精度 `Decimal` 交叉统计量，构建可交换结合的加权最小二乘正规方程分片并求解岭回归闭式解；
 4. `syrup_grad_sched` 基于分片正规方程统计量执行未归一化梯度聚合、全局单次权重归一化、L2 范数裁剪与版本化学习率调度；
 5. `falsegrain_gate` 根据残差分布区分伪晶异常罐（直接隔离）与正常高过饱和度长尾罐（软降权），校验规则修订号与迟到罐撤回名单；
-6. `pan_audit_check` 串联全流程并生成归约前后权重差异对账表；
-7. `brix_replay_bench` 提供五态切批等价检验与 `tracemalloc` 线性复杂度基准评估。
+6. `pan_audit_check` 串联全流程并生成归约前后权重差异对账表，同时保留每批归约工件（窗口内读数、矩、门控乘数）供确定性重放；
+7. `pan_recovery_coordinator` 基于撤回账本与归约工件做系统侧恢复资格判定（tainted/clean/blocked）、分段释放前缀规划、确定性重放与纪元栅栏提交；
+8. `brix_replay_bench` 提供五态切批等价检验、故障罐撤回恢复对拍与 `tracemalloc` 线性复杂度/恢复包络基准评估。
 
 ## 3. 版本传播与持久化隔离
 
-`sugar_rule_wal` 使用 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务维护 `rule_versions`、`pan_checkpoints`、`batch_commits`、`pan_retractions` 与 `audit_trails` 五张表。每次提交核验 `expected_revision` 与幂等摘要，若遇版本回滚或迟到罐撤回，账本先将受影响提交与检查点置为 `frozen`，再基于未被隔离的保留分片重建一致起晶权重。
+`sugar_rule_wal` 使用 SQLite WAL 模式及 `BEGIN IMMEDIATE` 事务维护 `rule_versions`、`pan_checkpoints`、`batch_commits`、`pan_retractions`、`recovery_events` 与 `audit_trails` 六张表。每次提交核验 `expected_revision` 与幂等摘要，若遇版本回滚或迟到罐撤回，账本先将受影响提交与检查点（含撤回罐批次及其梯度血缘后缀）置为 `frozen`，再基于未被隔离的保留分片重建一致起晶权重。
+
+账本在 `ledger_meta` 中维护单调递增的 `recovery_epoch`：提交、回滚、审计与恢复终结均在同一事务内推进纪元。`pan_recovery_coordinator` 构建恢复计划时捕获当前纪元，重放只在进程内进行（不落库），终结时由 `finalize_recovery` 在 `BEGIN IMMEDIATE` 事务内核验纪元：纪元已被并发写入推进则抛出 `StaleRecoveryEpochError` 并整体回滚，任何陈旧重放检查点都不会生效；纪元一致时原子写入 `recovery_events`、将批次由 `frozen` 置为 `recovered` 并安装新的活跃检查点，原冻结检查点保留用于审计。tainted 批次重算矩并将撤回罐门控乘数置零，clean 批次复用原矩与乘数，补齐槽位始终零权重，因此重放正规方程与“故障罐从未报样”的对照账本逐位相等。

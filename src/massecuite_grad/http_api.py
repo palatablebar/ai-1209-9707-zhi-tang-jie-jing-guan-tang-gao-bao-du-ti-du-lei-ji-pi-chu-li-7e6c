@@ -11,9 +11,11 @@ from urllib.parse import urlparse
 
 from massecuite_grad.pan_audit_check.service import PanCalibrationWorkbench
 from massecuite_grad.pan_lot_intake.contracts import PanIntakeError
+from massecuite_grad.pan_recovery_coordinator import PanRecoveryCoordinator
 from massecuite_grad.sugar_rule_wal.contracts import (
     FrozenVersionError,
     IdempotencyMismatchError,
+    StaleRecoveryEpochError,
     WalRevisionConflictError,
 )
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger
@@ -24,6 +26,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/pan/state", "summary": "Active rule version, revision, and seeding weights"},
     {"method": "POST", "path": "/api/v1/pan/batches", "summary": "Submit vacuum pan micro-batch readings"},
     {"method": "POST", "path": "/api/v1/pan/policies/rollback", "summary": "Rollback rule version and isolate retracted pans"},
+    {"method": "GET", "path": "/api/v1/pan/recovery/plan", "summary": "System-decided segmented recovery plan for frozen batches"},
+    {"method": "POST", "path": "/api/v1/pan/recovery/execute", "summary": "Replay and release recoverable frozen batches under epoch fencing"},
     {"method": "GET", "path": "/api/v1/pan/audit", "summary": "Recent pre/post reduction reconciliation trail"},
 )
 
@@ -33,6 +37,7 @@ class PanHttpRouter:
 
     def __init__(self, workbench: PanCalibrationWorkbench) -> None:
         self.workbench = workbench
+        self.coordinator = PanRecoveryCoordinator(workbench)
 
     def dispatch(
         self,
@@ -51,6 +56,7 @@ class PanHttpRouter:
                 "active_version": state.active_rule.rule_version,
                 "active_revision": state.active_rule.revision,
                 "commit_count": state.commit_count,
+                "recovery_epoch": state.recovery_epoch,
             }
 
         if verb == "GET" and path == "/routes":
@@ -64,8 +70,35 @@ class PanHttpRouter:
                 "frozen_batches": list(state.frozen_batches),
                 "frozen_versions": list(state.frozen_versions),
                 "retracted_pans": list(state.retracted_pans),
+                "recovered_batches": list(state.recovered_batches),
+                "recovery_epoch": state.recovery_epoch,
                 "commit_count": state.commit_count,
             }
+
+        if verb == "GET" and path == "/api/v1/pan/recovery/plan":
+            plan = self.coordinator.build_recovery_plan()
+            return HTTPStatus.OK.value, {
+                "plan_id": plan.plan_id,
+                "epoch": plan.epoch,
+                "restored_version": plan.restored_version,
+                "retracted_pans": list(plan.retracted_pans),
+                "items": [asdict(item) for item in plan.items],
+                "recoverable_batches": list(plan.recoverable_batches),
+                "blocked_batches": list(plan.blocked_batches),
+                "release_windows": [list(window) for window in plan.release_windows],
+            }
+
+        if verb == "POST" and path == "/api/v1/pan/recovery/execute":
+            try:
+                payload = json.loads(body_bytes.decode("utf-8") if body_bytes else "{}")
+                if not isinstance(payload, dict):
+                    return HTTPStatus.BAD_REQUEST.value, {"error": "JSON object body required"}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return HTTPStatus.BAD_REQUEST.value, {"error": f"Invalid JSON payload: {exc}"}
+            try:
+                return self._handle_execute_recovery(payload)
+            except StaleRecoveryEpochError as exc:
+                return HTTPStatus.CONFLICT.value, {"error": str(exc), "stale": True}
 
         if verb == "GET" and path == "/api/v1/pan/audit":
             entries = self.workbench.ledger.list_audit_records(limit=30)
@@ -101,7 +134,7 @@ class PanHttpRouter:
                 if path == "/api/v1/pan/batches":
                     return self._handle_submit_batch(payload)
                 return self._handle_rollback(payload)
-            except (WalRevisionConflictError, FrozenVersionError, IdempotencyMismatchError) as exc:
+            except (WalRevisionConflictError, FrozenVersionError, IdempotencyMismatchError, StaleRecoveryEpochError) as exc:
                 return HTTPStatus.CONFLICT.value, {"error": str(exc)}
             except (PanIntakeError, ValueError, TypeError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY.value, {"error": str(exc)}
@@ -172,6 +205,37 @@ class PanHttpRouter:
             "frozen_versions": list(outcome.frozen_versions),
             "frozen_batches": list(outcome.frozen_batches),
             "retracted_pans": list(outcome.retracted_pans),
+        }
+
+    def _handle_execute_recovery(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        retract_pans = payload.get("retract_pans")
+        plan = self.coordinator.build_recovery_plan(
+            retracted_pans=[str(p) for p in retract_pans] if retract_pans else None,
+        )
+        max_batches = payload.get("max_batches")
+        reference_weights = payload.get("reference_weights")
+        reference_bias = payload.get("reference_bias")
+        txn = self.coordinator.execute_recovery(
+            plan,
+            max_batches=int(max_batches) if max_batches is not None else None,
+            reference_weights=[float(w) for w in reference_weights] if reference_weights else None,
+            reference_bias=float(reference_bias) if reference_bias is not None else None,
+            recovery_id=str(payload["recovery_id"]) if payload.get("recovery_id") else None,
+        )
+        status = HTTPStatus.CONFLICT if txn.stale else HTTPStatus.OK
+        return status.value, {
+            "recovery_id": txn.recovery_id,
+            "stale": txn.stale,
+            "plan_epoch": txn.plan_epoch,
+            "finalized_epoch": txn.finalized_epoch,
+            "new_revision": txn.new_revision,
+            "restored_version": txn.restored_version,
+            "retracted_pans": list(txn.retracted_pans),
+            "replayed": [asdict(item) for item in txn.replayed],
+            "blocked_batches": list(txn.blocked_batches),
+            "final_weights": list(txn.final_weights),
+            "final_bias": txn.final_bias,
+            "max_parity_diff": txn.max_parity_diff,
         }
 
 

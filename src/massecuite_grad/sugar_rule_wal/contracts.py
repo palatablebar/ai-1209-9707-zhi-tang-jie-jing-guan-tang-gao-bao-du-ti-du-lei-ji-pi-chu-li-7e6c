@@ -89,6 +89,18 @@ class AuditEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class StaleRecoveryEpochError(RuntimeError):
+    """Raised when a recovery is finalized against an epoch that another mutation already advanced."""
+
+    message: str
+    observed_epoch: int
+    expected_epoch: int
+
+    def __str__(self) -> str:
+        return f"{self.message} (expected epoch {self.expected_epoch}, observed {self.observed_epoch})"
+
+
+@dataclass(frozen=True, slots=True)
 class LedgerState:
     active_rule: RuleProfile
     latest_checkpoint: CheckpointSnapshot
@@ -96,3 +108,31 @@ class LedgerState:
     frozen_versions: tuple[str, ...]
     retracted_pans: tuple[str, ...]
     commit_count: int
+    recovered_batches: tuple[str, ...] = ()
+    recovery_epoch: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredBatchEntry:
+    batch_id: str
+    classification: str  # clean | tainted
+    checkpoint_id: int
+    revision: int
+    step_index: int
+    weights: tuple[float, ...]
+    bias: float
+    total_active_weight: float
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryFinalization:
+    recovery_id: str
+    epoch: int
+    new_revision: int
+    restored_version: str
+    recovered_batches: tuple[RecoveredBatchEntry, ...]
+    blocked_batches: tuple[str, ...]
+    retracted_pans: tuple[str, ...]
+    final_weights: tuple[float, ...]
+    final_bias: float
+    final_step_index: int

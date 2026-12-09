@@ -3,11 +3,17 @@ from .contracts import (
     ReconciliationReport,
     RollbackAuditOutcome,
 )
-from .service import PanCalibrationWorkbench
+from .service import (
+    BatchReductionArtifact,
+    PanCalibrationWorkbench,
+    ReplayReceipt,
+)
 
 __all__ = [
     "BatchProcessOutcome",
+    "BatchReductionArtifact",
     "PanCalibrationWorkbench",
     "ReconciliationReport",
+    "ReplayReceipt",
     "RollbackAuditOutcome",
 ]

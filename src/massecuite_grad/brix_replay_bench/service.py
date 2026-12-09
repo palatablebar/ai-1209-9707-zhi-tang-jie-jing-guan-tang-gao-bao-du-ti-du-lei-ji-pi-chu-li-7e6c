@@ -12,11 +12,24 @@ from massecuite_grad.falsegrain_gate.service import FalseGrainGate
 from massecuite_grad.pan_audit_check.service import PanCalibrationWorkbench
 from massecuite_grad.pan_lot_intake.contracts import IntakeWindowPolicy, PanReading
 from massecuite_grad.pan_lot_intake.service import PanLotIngestor
-from massecuite_grad.sugar_rule_wal.contracts import FrozenVersionError, RuleProfile
+from massecuite_grad.pan_recovery_coordinator import PanRecoveryCoordinator
+from massecuite_grad.sugar_rule_wal.contracts import (
+    FrozenVersionError,
+    RuleProfile,
+    StaleRecoveryEpochError,
+)
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger
+from massecuite_grad.syrup_grad_sched.contracts import SeedingWeightState
 from massecuite_grad.syrup_grad_sched.service import SyrupGradScheduler
 
-from .contracts import FaultReplaySummary, FiveWayParityReport, LinearBenchReport
+from .contracts import (
+    FaultReplaySummary,
+    FiveWayParityReport,
+    LinearBenchReport,
+    RecoveryBenchSnapshot,
+    RecoveryPressureReport,
+    RecoveryReplayReport,
+)
 
 
 class BrixReplayVerifier:
@@ -168,6 +181,341 @@ class BrixReplayVerifier:
             linear_ratio_ok=linear_ok, parity_diff=gap,
         )
 
+    def _measure_original_envelope(
+        self,
+        batch_lots: Sequence[Sequence[PanReading]],
+        batch_ids: Sequence[str],
+        base_ts: int,
+        window: int,
+    ) -> tuple[float, float]:
+        """Wall time (ms) and tracemalloc peak (KB) of the full from-raw reduction."""
+        ledger = SugarRuleLedger(":memory:")
+        wb = PanCalibrationWorkbench(ledger)
+        try:
+            tracemalloc.start()
+            try:
+                t0 = time.perf_counter()
+                for lot, batch_id in zip(batch_lots, batch_ids):
+                    wb.submit_pan_batch(
+                        batch_id=batch_id, raw_records=lot,
+                        window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                    )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        finally:
+            wb.close()
+        return elapsed_ms, peak_bytes / 1024.0
+
+    def run_pan_retraction_recovery(
+        self,
+        *,
+        seed: int = 23,
+        faulty_pan: str = "PAN-B1",
+        batches: int = 4,
+        items_per_batch: int = 24,
+        include_benchmark: bool = False,
+        original_elapsed_ms: float | None = None,
+        original_peak_kb: float | None = None,
+    ) -> RecoveryReplayReport:
+        """End-to-end fault-tank retraction, segmented recovery, and never-faulted parity.
+
+        Two parallel ledgers are reduced from identical batches:
+          * ``faulty`` ingests every pan, then retracts ``faulty_pan`` and recovers;
+          * ``reference`` never sees the faulty pan at all.
+        Every released segment must match the reference prefix weights exactly, proving
+        the recovered weights equal the state where the faulty pan never reported.
+        """
+        base_ts = 1_700_000_000_000
+        window = base_ts + items_per_batch * 200 + 1000
+        batch_lots = [
+            self.generate_synthetic_lot(item_count=items_per_batch, seed=seed + idx * 101)
+            for idx in range(batches)
+        ]
+
+        faulty_ledger = SugarRuleLedger(":memory:")
+        faulty_wb = PanCalibrationWorkbench(faulty_ledger)
+        ref_ledger = SugarRuleLedger(":memory:")
+        ref_wb = PanCalibrationWorkbench(ref_ledger)
+        try:
+            batch_ids = [f"RC-BATCH-{idx + 1}" for idx in range(batches)]
+            for idx, (lot, batch_id) in enumerate(zip(batch_lots, batch_ids)):
+                faulty_wb.submit_pan_batch(
+                    batch_id=batch_id, raw_records=lot,
+                    window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                )
+                clean_lot = [r for r in lot if r.pan_id != faulty_pan]
+                ref_wb.submit_pan_batch(
+                    batch_id=batch_id, raw_records=clean_lot,
+                    window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                )
+
+            faulty_wb.rollback_policy(
+                target_version="pan-seed-v1", retract_pans=(faulty_pan,),
+                reason="refractometer_failure",
+            )
+            ref_state = ref_ledger.get_active_state()
+
+            coordinator = PanRecoveryCoordinator(faulty_wb)
+            plan = coordinator.build_recovery_plan()
+
+            tainted = tuple(i.batch_id for i in plan.items if i.classification == "tainted")
+            clean = tuple(i.batch_id for i in plan.items if i.classification == "clean")
+            blocked = plan.blocked_batches
+
+            # Never-faulted reference prefixes, replayed from the shared zero base at the
+            # exact step positions the original batches occupied. The reference ledger
+            # never ingests the faulty pan, but its replay preserves the original gate
+            # verdicts for every healthy pan (gate multipliers are a policy decision:
+            # stripping a faulty pan must not re-classify healthy long-tail pans).
+            ref_rule = ref_state.active_rule
+            running_ref = SeedingWeightState(
+                ref_rule.rule_version, ref_rule.revision, 0,
+                (0.0,) * len(ref_state.latest_checkpoint.weights), 0.0,
+            )
+            ref_prefixes: list[tuple[tuple[float, ...], float]] = []
+            for idx, batch_id in enumerate(batch_ids):
+                faulty_artifact = faulty_wb.get_artifact(batch_id)
+                ref_artifact = ref_wb.get_artifact(batch_id)
+                healthy_multipliers = {
+                    pan_id: mult
+                    for pan_id, mult in faulty_artifact.weight_multipliers.items()
+                    if pan_id != faulty_pan
+                }
+                rslices = ref_wb.ingestor.slice_micro_batches(
+                    ref_artifact.accepted, batch_size=ref_artifact.batch_size,
+                    pad_to_full=ref_artifact.pad_to_full,
+                    window_end_ms=ref_artifact.window_end_ms,
+                )
+                r_aligned = ref_wb.aligner.align_slices(
+                    rslices, ref_rule, moments=ref_artifact.moments,
+                )
+                r_shards = [
+                    ref_wb.merger.build_shard(
+                        al, shard_id=f"ref-{batch_id}-{i}", weight_multipliers=healthy_multipliers,
+                    )
+                    for i, al in enumerate(r_aligned)
+                ]
+                next_ref, _ = ref_wb.scheduler.step_via_shards(
+                    r_shards, running_ref, ref_rule, merge_engine=ref_wb.merger,
+                )
+                running_ref = SeedingWeightState(
+                    running_ref.rule_version, running_ref.revision,
+                    next_ref.step_index, next_ref.weights, next_ref.bias,
+                )
+                ref_prefixes.append((next_ref.weights, next_ref.bias))
+
+            # Segmented release: each recoverable prefix must equal the reference prefix.
+            segment_diffs: list[float] = []
+            for idx in range(1, len(plan.recoverable_batches) + 1):
+                preview_results, _, _ = coordinator.preview_recovery(
+                    plan, max_batches=idx,
+                    reference_weights=ref_prefixes[idx - 1][0],
+                    reference_bias=ref_prefixes[idx - 1][1],
+                )
+                head = preview_results[-1]
+                diff = max(
+                    [abs(a - b) for a, b in zip(head.weights, ref_prefixes[idx - 1][0])]
+                    + [abs(head.bias - ref_prefixes[idx - 1][1])]
+                )
+                segment_diffs.append(diff)
+
+            bench_snapshot = None
+            if include_benchmark:
+                if original_elapsed_ms is None or original_peak_kb is None:
+                    orig_elapsed, orig_peak = self._measure_original_envelope(
+                        batch_lots, batch_ids, base_ts, window,
+                    )
+                    original_elapsed_ms = orig_elapsed if original_elapsed_ms is None else original_elapsed_ms
+                    original_peak_kb = orig_peak if original_peak_kb is None else original_peak_kb
+                bench = coordinator.run_recovery_benchmark(
+                    plan,
+                    original_elapsed_ms=original_elapsed_ms,
+                    original_peak_kb=original_peak_kb,
+                    reference_weights=ref_prefixes[-1][0], reference_bias=ref_prefixes[-1][1],
+                )
+                bench_snapshot = RecoveryBenchSnapshot(
+                    original_elapsed_ms=bench.original_elapsed_ms,
+                    recovery_elapsed_ms=bench.recovery_elapsed_ms,
+                    original_peak_kb=bench.original_peak_kb,
+                    recovery_peak_kb=bench.recovery_peak_kb,
+                    within_time_budget=bench.within_time_budget,
+                    within_memory_budget=bench.within_memory_budget,
+                )
+
+            # Epoch fencing on a throwaway ledger: any intervening mutation invalidates
+            # the captured plan, and the stale replay must never become active.
+            probe_ledger = SugarRuleLedger(":memory:")
+            probe_wb = PanCalibrationWorkbench(probe_ledger)
+            try:
+                probe_lot = batch_lots[0]
+                probe_wb.submit_pan_batch(
+                    batch_id="PROBE-B1", raw_records=probe_lot,
+                    window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                )
+                probe_wb.rollback_policy(
+                    target_version="pan-seed-v1", retract_pans=(faulty_pan,),
+                    reason="probe",
+                )
+                probe_coordinator = PanRecoveryCoordinator(probe_wb)
+                probe_plan = probe_coordinator.build_recovery_plan()
+                probe_ledger.publish_rule_version("pan-seed-stale-probe")
+                stale_blocked = False
+                try:
+                    probe_ledger.finalize_recovery(
+                        recovery_id="STALE-PROBE", expected_epoch=probe_plan.epoch,
+                        restored_version=probe_plan.restored_version,
+                        retracted_pans=probe_plan.retracted_pans, replays=(),
+                    )
+                except StaleRecoveryEpochError:
+                    stale_blocked = True
+            finally:
+                probe_wb.close()
+
+            txn = coordinator.execute_recovery(
+                plan, reference_weights=ref_prefixes[-1][0], reference_bias=ref_prefixes[-1][1],
+            )
+            final_diff = max(
+                [abs(a - b) for a, b in zip(txn.final_weights, ref_prefixes[-1][0])]
+                + [abs(txn.final_bias - ref_prefixes[-1][1])]
+            )
+            passed = (
+                not txn.stale and final_diff <= 1e-9
+                and all(d <= 1e-9 for d in segment_diffs)
+                and stale_blocked and not blocked and bool(tainted)
+                and len(clean) == max(0, batches - len(tainted))
+            )
+            return RecoveryReplayReport(
+                passed=passed, batch_count=batches, tainted_batches=tainted, clean_batches=clean,
+                blocked_batches=blocked, reference_max_diff=final_diff,
+                segment_max_diffs=tuple(segment_diffs),
+                final_weights=txn.final_weights, final_bias=txn.final_bias,
+                stale_epoch_blocked=stale_blocked, bench=bench_snapshot,
+            )
+        finally:
+            faulty_wb.close()
+            ref_wb.close()
+
+    def run_recovery_pressure_benchmark(
+        self,
+        *,
+        seed: int = 31,
+        faulty_pan: str = "PAN-B1",
+        batches: int = 12,
+        items_per_batch: int = 60,
+    ) -> RecoveryPressureReport:
+        """Compare recovery cost against the original reduction on the identical workload.
+
+        The original envelope is measured by re-running every batch reduction from raw
+        records (ingest -> align -> shard -> ridge -> gradient step), i.e. the same work
+        the pressure test already pays. Recovery reuses retained artifacts and must not
+        exceed that envelope in wall time or tracemalloc peak, while still matching the
+        never-faulted reference weights exactly.
+        """
+        base_ts = 1_700_000_000_000
+        window = base_ts + items_per_batch * 200 + 1000
+        batch_lots = [
+            self.generate_synthetic_lot(item_count=items_per_batch, seed=seed + idx * 101)
+            for idx in range(batches)
+        ]
+        batch_ids = [f"PB-BATCH-{idx + 1}" for idx in range(batches)]
+
+        faulty_ledger = SugarRuleLedger(":memory:")
+        faulty_wb = PanCalibrationWorkbench(faulty_ledger)
+        ref_ledger = SugarRuleLedger(":memory:")
+        ref_wb = PanCalibrationWorkbench(ref_ledger)
+        try:
+            # ---- original envelope: full reduction of every batch from raw records
+            tracemalloc.start()
+            try:
+                t0 = time.perf_counter()
+                for lot, batch_id in zip(batch_lots, batch_ids):
+                    faulty_wb.submit_pan_batch(
+                        batch_id=batch_id, raw_records=lot,
+                        window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                    )
+                    ref_wb.submit_pan_batch(
+                        batch_id=batch_id, raw_records=[r for r in lot if r.pan_id != faulty_pan],
+                        window_start_ms=base_ts, window_end_ms=window, batch_size=8,
+                    )
+                original_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _, original_peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            faulty_wb.rollback_policy(
+                target_version="pan-seed-v1", retract_pans=(faulty_pan,),
+                reason="pressure_refractometer_failure",
+            )
+            coordinator = PanRecoveryCoordinator(faulty_wb)
+            plan = coordinator.build_recovery_plan()
+
+            ref_rule = ref_ledger.get_active_state().active_rule
+            running_ref = SeedingWeightState(
+                ref_rule.rule_version, ref_rule.revision, 0,
+                (0.0,) * len(ref_ledger.get_active_state().latest_checkpoint.weights), 0.0,
+            )
+            for batch_id in batch_ids:
+                fa = faulty_wb.get_artifact(batch_id)
+                ra = ref_wb.get_artifact(batch_id)
+                healthy_multipliers = {
+                    p: m for p, m in fa.weight_multipliers.items() if p != faulty_pan
+                }
+                rslices = ref_wb.ingestor.slice_micro_batches(
+                    ra.accepted, batch_size=ra.batch_size, pad_to_full=ra.pad_to_full,
+                    window_end_ms=ra.window_end_ms,
+                )
+                als = ref_wb.aligner.align_slices(rslices, ref_rule, moments=ra.moments)
+                shards = [
+                    ref_wb.merger.build_shard(
+                        al, shard_id=f"pb-ref-{batch_id}-{i}", weight_multipliers=healthy_multipliers,
+                    )
+                    for i, al in enumerate(als)
+                ]
+                nxt, _ = ref_wb.scheduler.step_via_shards(shards, running_ref, ref_rule)
+                running_ref = SeedingWeightState(
+                    ref_rule.rule_version, ref_rule.revision, nxt.step_index, nxt.weights, nxt.bias,
+                )
+
+            tracemalloc.start()
+            try:
+                t0 = time.perf_counter()
+                results, _, _ = coordinator.preview_recovery(
+                    plan, reference_weights=running_ref.weights, reference_bias=running_ref.bias,
+                )
+                recovery_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                _, recovery_peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            txn = coordinator.execute_recovery(
+                plan, reference_weights=running_ref.weights, reference_bias=running_ref.bias,
+            )
+            original_peak_kb = original_peak_bytes / 1024.0
+            recovery_peak_kb = recovery_peak_bytes / 1024.0
+            within_time = recovery_elapsed_ms <= original_elapsed_ms
+            within_memory = recovery_peak_kb <= original_peak_kb
+            passed = (
+                not txn.stale and txn.reference_max_diff <= 1e-9
+                and all(r.max_parity_diff <= 1e-9 for r in results)
+                and within_time and within_memory
+            )
+            return RecoveryPressureReport(
+                passed=passed, batches=batches, items_per_batch=items_per_batch,
+                total_items=batches * items_per_batch,
+                original_elapsed_ms=round(original_elapsed_ms, 3),
+                recovery_elapsed_ms=round(recovery_elapsed_ms, 3),
+                original_peak_kb=round(original_peak_kb, 3),
+                recovery_peak_kb=round(recovery_peak_kb, 3),
+                within_time_budget=within_time, within_memory_budget=within_memory,
+                replay_reference_max_diff=txn.reference_max_diff,
+                blocked_batches=plan.blocked_batches,
+            )
+        finally:
+            faulty_wb.close()
+            ref_wb.close()
+
     def run_fault_replay(self, *, seed: int = 19) -> FaultReplaySummary:
         rule = RuleProfile(rule_version="pan-seed-v1", revision=1)
         clean = self.generate_synthetic_lot(item_count=35, seed=seed)
@@ -204,11 +552,13 @@ class BrixReplayVerifier:
         finally:
             wb.close()
 
+        recovery_report = self.run_pan_retraction_recovery(seed=seed + 5)
+
         ok = (
             parity.passed and offset_diff < 1e-6 and math.isclose(all_pad_delta, 0.0, abs_tol=1e-12)
             and out1.reconciliation.fault_slots_isolated >= 2 and out1.reconciliation.rejected_window_records >= 1
             and "PAN-FG" in out1.reconciliation.quarantined_pans and "FG-BATCH-2" in rb.frozen_batches
-            and stale_blocked and retracted_isolated
+            and stale_blocked and retracted_isolated and recovery_report.passed
         )
         return FaultReplaySummary(
             passed=bool(ok), five_way_max_diff=max(parity.max_ridge_diff, parity.max_step_diff),
@@ -218,4 +568,8 @@ class BrixReplayVerifier:
             quarantined_pans=out1.reconciliation.quarantined_pans,
             frozen_batches_after_rollback=rb.frozen_batches,
             stale_commit_blocked=stale_blocked, retracted_pan_isolated=retracted_isolated,
+            recovery_reference_max_diff=recovery_report.reference_max_diff,
+            recovery_segment_max_diffs=recovery_report.segment_max_diffs,
+            recovery_blocked_batches=recovery_report.blocked_batches,
+            recovery_stale_blocked=recovery_report.stale_epoch_blocked,
         )

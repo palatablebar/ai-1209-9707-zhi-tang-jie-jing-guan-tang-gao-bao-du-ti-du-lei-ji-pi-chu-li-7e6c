@@ -11,10 +11,11 @@
 - `src/massecuite_grad/crystal_merge_core/` — 基于 `Fraction`/`Decimal` 的精确加权最小二乘正规方程分片合并
 - `src/massecuite_grad/syrup_grad_sched/` — 起晶控制权重梯度累积、L2 范数裁剪与版本化步长调度
 - `src/massecuite_grad/falsegrain_gate/` — 伪晶异常罐隔离、迟到罐撤回阻断与跨批对拍门控
-- `src/massecuite_grad/sugar_rule_wal/` — SQLite WAL 起晶规则版本账本、检查点快照、幂等提交与乐观锁回滚
-- `src/massecuite_grad/pan_audit_check/` — 归约前后权重对账汇总与全链路编排引擎
-- `src/massecuite_grad/brix_replay_bench/` — 五态切批等价对拍器与 `tracemalloc` 线性吞吐基准
-- `src/massecuite_grad/cli.py` — 命令行入口（`demo` / `bench` / `fault-replay` / `serve`）
+- `src/massecuite_grad/sugar_rule_wal/` — SQLite WAL 起晶规则版本账本、检查点快照、幂等提交、乐观锁回滚与单调恢复纪元栅栏
+- `src/massecuite_grad/pan_recovery_coordinator/` — 故障罐撤回后的系统侧恢复资格判定、分段释放规划、确定性重放与纪元栅栏提交
+- `src/massecuite_grad/pan_audit_check/` — 归约前后权重对账汇总、批归约工件留存与全链路编排引擎
+- `src/massecuite_grad/brix_replay_bench/` — 五态切批等价对拍器、撤回恢复对拍与 `tracemalloc` 线性吞吐/恢复包络基准
+- `src/massecuite_grad/cli.py` — 命令行入口（`demo` / `bench` / `fault-replay` / `recovery-replay` / `recovery-bench` / `serve`）
 - `src/massecuite_grad/http_api.py` — 标准库 `ThreadingHTTPServer` 诊断与控制 API
 - `tests/` — 分模块单元测试与 CLI/HTTP 冒烟测试
 
@@ -25,6 +26,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m massecuite_grad.cli demo
 PYTHONPATH=src python3 -m massecuite_grad.cli bench --items 1500 --batch-size 50
 PYTHONPATH=src python3 -m massecuite_grad.cli fault-replay
+PYTHONPATH=src python3 -m massecuite_grad.cli recovery-replay
+PYTHONPATH=src python3 -m massecuite_grad.cli recovery-bench
 PYTHONPATH=src python3 -m massecuite_grad.cli serve --host 0.0.0.0 --port 8000
 ```
 

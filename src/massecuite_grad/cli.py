@@ -56,6 +56,24 @@ def run_fault_replay_command() -> dict[str, object]:
     return {"mode": "fault-replay", **asdict(summary)}
 
 
+def run_recovery_replay_command(
+    *, batches: int = 6, items_per_batch: int = 30, benchmark: bool = False
+) -> dict[str, object]:
+    verifier = BrixReplayVerifier()
+    report = verifier.run_pan_retraction_recovery(
+        batches=batches, items_per_batch=items_per_batch, include_benchmark=benchmark,
+    )
+    return {"mode": "recovery-replay", **asdict(report)}
+
+
+def run_recovery_bench_command(*, batches: int = 12, items_per_batch: int = 60) -> dict[str, object]:
+    verifier = BrixReplayVerifier()
+    report = verifier.run_recovery_pressure_benchmark(
+        batches=batches, items_per_batch=items_per_batch,
+    )
+    return {"mode": "recovery-bench", **asdict(report)}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="massecuite-grad",
@@ -70,6 +88,21 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50)
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run fault injection & parity replay")
+
+    rec_p = sub.add_parser(
+        "recovery-replay",
+        help="Replay fault-tank retraction, segmented release, and never-faulted weight parity",
+    )
+    rec_p.add_argument("--batches", type=int, default=6)
+    rec_p.add_argument("--items-per-batch", type=int, default=30)
+    rec_p.add_argument("--benchmark", action="store_true")
+
+    rb_p = sub.add_parser(
+        "recovery-bench",
+        help="Measure recovery wall time and tracemalloc peak against the original reduction envelope",
+    )
+    rb_p.add_argument("--batches", type=int, default=12)
+    rb_p.add_argument("--items-per-batch", type=int, default=60)
 
     serve_p = sub.add_parser("serve", help="Start HTTP diagnostic & calibration server")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -90,6 +123,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command in {"fault-replay", "fuzz"}:
         result = run_fault_replay_command()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result["passed"] else 1
+    if args.command == "recovery-replay":
+        result = run_recovery_replay_command(
+            batches=args.batches, items_per_batch=args.items_per_batch, benchmark=args.benchmark,
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result["passed"] else 1
+    if args.command == "recovery-bench":
+        result = run_recovery_bench_command(
+            batches=args.batches, items_per_batch=args.items_per_batch,
+        )
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result["passed"] else 1
     if args.command == "serve":

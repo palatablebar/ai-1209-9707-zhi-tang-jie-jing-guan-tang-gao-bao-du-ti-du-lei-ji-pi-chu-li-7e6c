@@ -13,11 +13,16 @@ from .contracts import (
     FrozenVersionError,
     IdempotencyMismatchError,
     LedgerState,
+    RecoveredBatchEntry,
+    RecoveryFinalization,
     RetractionRecord,
     RollbackOutcome,
     RuleProfile,
+    StaleRecoveryEpochError,
     WalRevisionConflictError,
 )
+
+EPOCH_META_KEY = "recovery_epoch"
 
 
 def compute_batch_digest(payload: object) -> str:
@@ -79,8 +84,48 @@ class SugarRuleLedger:
                 retracted_pans_json TEXT NOT NULL, summary_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS recovery_events (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recovery_id TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
+                restored_version TEXT NOT NULL, batch_id TEXT NOT NULL, classification TEXT NOT NULL,
+                checkpoint_id INTEGER NOT NULL, retracted_pans_json TEXT NOT NULL,
+                weights_json TEXT NOT NULL, bias REAL NOT NULL, total_active_weight REAL NOT NULL
+            );
             """
         )
+
+    def _current_epoch_locked(self) -> int:
+        row = self._conn.execute(
+            "SELECT value FROM ledger_meta WHERE key = ?", (EPOCH_META_KEY,)
+        ).fetchone()
+        return 0 if row is None else int(row["value"])
+
+    def _bump_epoch_locked(self) -> int:
+        """Advance the monotonic recovery epoch. Must run inside an open write transaction."""
+        next_epoch = self._current_epoch_locked() + 1
+        self._conn.execute(
+            "INSERT OR REPLACE INTO ledger_meta VALUES (?, ?)", (EPOCH_META_KEY, str(next_epoch))
+        )
+        return next_epoch
+
+    def current_recovery_epoch(self) -> int:
+        return self._current_epoch_locked()
+
+    def list_frozen_batches(self) -> tuple[str, ...]:
+        """Frozen batch ids in original commit (revision) order."""
+        rows = self._conn.execute(
+            "SELECT batch_id FROM batch_commits WHERE status = 'frozen' "
+            "ORDER BY revision ASC, batch_id ASC"
+        ).fetchall()
+        return tuple(str(r["batch_id"]) for r in rows)
+
+    def get_commit_pan_ids(self, batch_id: str) -> tuple[str, ...]:
+        row = self._conn.execute(
+            "SELECT pan_ids_json FROM batch_commits WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if row is None:
+            return ()
+        return tuple(sorted(json.loads(row["pan_ids_json"])))
 
     def _seed_initial_state(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -97,6 +142,7 @@ class SugarRuleLedger:
                 )
                 self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_version', 'pan-seed-v1')")
                 self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', '1')")
+                self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES (?, '0')", (EPOCH_META_KEY,))
             self._conn.execute("COMMIT")
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -153,10 +199,17 @@ class SugarRuleLedger:
             r["pan_id"] for r in self._conn.execute("SELECT pan_id FROM pan_retractions ORDER BY pan_id ASC").fetchall()
         )
         cnt = int(self._conn.execute("SELECT COUNT(*) AS cnt FROM batch_commits").fetchone()["cnt"])
+        recovered_batches = tuple(
+            r["batch_id"]
+            for r in self._conn.execute(
+                "SELECT DISTINCT batch_id FROM recovery_events ORDER BY seq_id ASC"
+            ).fetchall()
+        )
         return LedgerState(
             active_rule=rule, latest_checkpoint=self._row_to_ckpt(ckpt_row),
             frozen_batches=frozen_batches, frozen_versions=frozen_versions,
             retracted_pans=retracted_pans, commit_count=cnt,
+            recovered_batches=recovered_batches, recovery_epoch=self._current_epoch_locked(),
         )
 
     def publish_rule_version(
@@ -186,6 +239,7 @@ class SugarRuleLedger:
             )
             self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_version', ?)", (rule_version,))
             self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', ?)", (str(new_rev),))
+            self._bump_epoch_locked()
             self._conn.execute("COMMIT")
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -237,6 +291,7 @@ class SugarRuleLedger:
                 (batch_id, idempotency_key, payload_digest, rule_version, new_rev, ckpt_id, json.dumps(list(pan_tuple))),
             )
             self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', ?)", (str(new_rev),))
+            self._bump_epoch_locked()
             self._conn.execute("COMMIT")
             return CommitReceipt(
                 batch_id=batch_id, rule_version=rule_version, revision=new_rev,
@@ -272,16 +327,45 @@ class SugarRuleLedger:
             frozen_batch_ids = [r["batch_id"] for r in self._conn.execute("SELECT batch_id FROM batch_commits WHERE status = 'frozen'").fetchall()]
             for pan_id in retract_list:
                 affected: list[str] = []
-                for row in self._conn.execute("SELECT batch_id, checkpoint_id, pan_ids_json FROM batch_commits").fetchall():
+                tainted_rows = self._conn.execute(
+                    "SELECT batch_id, checkpoint_id, revision, pan_ids_json FROM batch_commits "
+                    "WHERE status != 'frozen' ORDER BY revision ASC, batch_id ASC"
+                ).fetchall()
+                first_tainted_rev: int | None = None
+                tainted_batch_ids: set[str] = set()
+                for row in tainted_rows:
                     if pan_id in json.loads(row["pan_ids_json"]):
-                        affected.append(str(row["batch_id"]))
-                        self._conn.execute("UPDATE batch_commits SET status = 'frozen' WHERE batch_id = ?", (row["batch_id"],))
-                        self._conn.execute("UPDATE pan_checkpoints SET status = 'frozen' WHERE checkpoint_id = ?", (row["checkpoint_id"],))
+                        tainted_batch_ids.add(str(row["batch_id"]))
+                        if first_tainted_rev is None or int(row["revision"]) < first_tainted_rev:
+                            first_tainted_rev = int(row["revision"])
+
+                # A retracted pan invalidates its own batches AND every later committed
+                # batch, because later checkpoints accumulated on top of the tainted
+                # gradient. Freeze the whole suffix from the first tainted batch so the
+                # recovery coordinator can replay it in commit order with the pan masked.
+                suffix_rows = []
+                if first_tainted_rev is not None:
+                    suffix_rows = self._conn.execute(
+                        "SELECT batch_id, checkpoint_id FROM batch_commits "
+                        "WHERE status != 'frozen' AND revision >= ? ORDER BY revision ASC, batch_id ASC",
+                        (first_tainted_rev,),
+                    ).fetchall()
+                for row in suffix_rows:
+                    batch_id = str(row["batch_id"])
+                    affected.append(batch_id)
+                    self._conn.execute(
+                        "UPDATE batch_commits SET status = 'frozen' WHERE batch_id = ?", (batch_id,)
+                    )
+                    self._conn.execute(
+                        "UPDATE pan_checkpoints SET status = 'frozen' WHERE checkpoint_id = ?",
+                        (int(row["checkpoint_id"]),),
+                    )
                 self._conn.execute(
                     "INSERT OR REPLACE INTO pan_retractions VALUES (?, ?, ?, ?)",
                     (pan_id, reason, active_rev + 1, json.dumps(affected)),
                 )
                 frozen_batch_ids.extend(b for b in affected if b not in frozen_batch_ids)
+                _ = tainted_batch_ids  # classification is recomputed by the recovery coordinator
 
             safe_row = self._conn.execute(
                 "SELECT * FROM pan_checkpoints WHERE rule_version = ? AND status = 'active' ORDER BY checkpoint_id DESC LIMIT 1",
@@ -294,6 +378,7 @@ class SugarRuleLedger:
             self._conn.execute("UPDATE rule_versions SET status = 'active' WHERE rule_version = ?", (target_version,))
             self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_version', ?)", (target_version,))
             self._conn.execute("INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', ?)", (str(new_rev),))
+            self._bump_epoch_locked()
             self._conn.execute("COMMIT")
             return RollbackOutcome(
                 restored_version=target_version, new_revision=new_rev,
@@ -328,6 +413,7 @@ class SugarRuleLedger:
                     json.dumps(list(entry.quarantined_pans)), json.dumps(list(entry.retracted_pans)), entry.summary_json,
                 ),
             )
+            self._bump_epoch_locked()
             self._conn.execute("COMMIT")
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -345,6 +431,145 @@ class SugarRuleLedger:
                 quarantined_pans=tuple(json.loads(r["quarantined_pans_json"])),
                 retracted_pans=tuple(json.loads(r["retracted_pans_json"])),
                 summary_json=str(r["summary_json"]),
+            )
+            for r in rows
+        )
+
+    def finalize_recovery(
+        self,
+        *,
+        recovery_id: str,
+        expected_epoch: int,
+        restored_version: str,
+        retracted_pans: Iterable[str],
+        replays: Sequence[Mapping[str, object]],
+        blocked_batches: Iterable[str] = (),
+    ) -> RecoveryFinalization:
+        """Atomically install replay checkpoints for salvaged frozen batches.
+
+        ``replays`` must be ordered by the original commit sequence. Every entry needs
+        ``batch_id``, ``classification`` (``clean``/``tainted``), ``weights``, ``bias``,
+        ``step_index`` and ``total_active_weight``. Fails with StaleRecoveryEpochError when
+        any concurrent commit/rollback/audit advanced the epoch since the plan was built.
+        """
+        replay_list = list(replays)
+        blocked_tuple = tuple(sorted({b for b in blocked_batches if b}))
+        retract_tuple = tuple(sorted({p.strip() for p in retracted_pans if p and p.strip()}))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            observed_epoch = self._current_epoch_locked()
+            if observed_epoch != expected_epoch:
+                raise StaleRecoveryEpochError(
+                    f"Recovery {recovery_id} finalized against a stale epoch",
+                    observed_epoch=observed_epoch,
+                    expected_epoch=expected_epoch,
+                )
+
+            active_ver = str(
+                self._conn.execute(
+                    "SELECT value FROM ledger_meta WHERE key = 'active_version'"
+                ).fetchone()["value"]
+            )
+            if restored_version != active_ver:
+                raise FrozenVersionError(
+                    f"Recovery target {restored_version} is no longer active (active={active_ver})"
+                )
+            retracted_known = {
+                r["pan_id"] for r in self._conn.execute("SELECT pan_id FROM pan_retractions").fetchall()
+            }
+            unknown = sorted(set(retract_tuple) - retracted_known)
+            if unknown:
+                raise ValueError(f"Recovery references pans that were never retracted: {unknown}")
+
+            cur_rev = int(
+                self._conn.execute(
+                    "SELECT value FROM ledger_meta WHERE key = 'active_revision'"
+                ).fetchone()["value"]
+            )
+            entries: list[RecoveredBatchEntry] = []
+            revision = cur_rev
+            last_step = 0
+            last_weights: tuple[float, ...] = ()
+            last_bias = 0.0
+            for replay in replay_list:
+                batch_id = str(replay["batch_id"])
+                classification = str(replay["classification"])
+                if classification not in {"clean", "tainted"}:
+                    raise ValueError(f"Invalid recovery classification for {batch_id}: {classification}")
+                commit_row = self._conn.execute(
+                    "SELECT * FROM batch_commits WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+                if commit_row is None:
+                    raise KeyError(f"Unknown batch cannot be recovered: {batch_id}")
+                if str(commit_row["status"]) != "frozen":
+                    raise FrozenVersionError(
+                        f"Batch {batch_id} status is {commit_row['status']}, only frozen batches can be recovered"
+                    )
+                weights = tuple(float(w) for w in replay["weights"])  # type: ignore[arg-type]
+                bias = float(replay["bias"])  # type: ignore[arg-type]
+                step_index = int(replay["step_index"])  # type: ignore[arg-type]
+                total_w = float(replay["total_active_weight"])  # type: ignore[arg-type]
+                revision += 1
+                cur = self._conn.execute(
+                    "INSERT INTO pan_checkpoints (rule_version, revision, step_index, weights_json, bias, "
+                    "total_active_weight, status, source_batch_id) VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
+                    (
+                        restored_version, revision, step_index,
+                        json.dumps(list(weights)), bias, total_w,
+                        f"RECOVERED:{batch_id}",
+                    ),
+                )
+                checkpoint_id = int(cur.lastrowid)
+                self._conn.execute(
+                    "UPDATE batch_commits SET status = 'recovered', revision = ?, checkpoint_id = ? WHERE batch_id = ?",
+                    (revision, checkpoint_id, batch_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO recovery_events (recovery_id, epoch, revision, restored_version, batch_id, "
+                    "classification, checkpoint_id, retracted_pans_json, weights_json, bias, total_active_weight) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        recovery_id, observed_epoch, revision, restored_version, batch_id, classification,
+                        checkpoint_id, json.dumps(list(retract_tuple)),
+                        json.dumps(list(weights)), bias, total_w,
+                    ),
+                )
+                entries.append(
+                    RecoveredBatchEntry(
+                        batch_id=batch_id, classification=classification, checkpoint_id=checkpoint_id,
+                        revision=revision, step_index=step_index, weights=weights, bias=bias,
+                        total_active_weight=total_w,
+                    )
+                )
+                last_step, last_weights, last_bias = step_index, weights, bias
+
+            if entries:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO ledger_meta VALUES ('active_revision', ?)", (str(revision),)
+                )
+            new_epoch = self._bump_epoch_locked()
+            self._conn.execute("COMMIT")
+            return RecoveryFinalization(
+                recovery_id=recovery_id, epoch=new_epoch, new_revision=revision,
+                restored_version=restored_version, recovered_batches=tuple(entries),
+                blocked_batches=blocked_tuple, retracted_pans=retract_tuple,
+                final_weights=last_weights, final_bias=last_bias, final_step_index=last_step,
+            )
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def list_recovery_events(self, limit: int = 50) -> tuple[RecoveredBatchEntry, ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM recovery_events ORDER BY seq_id ASC LIMIT ?", (limit,)
+        ).fetchall()
+        return tuple(
+            RecoveredBatchEntry(
+                batch_id=str(r["batch_id"]), classification=str(r["classification"]),
+                checkpoint_id=int(r["checkpoint_id"]), revision=int(r["revision"]),
+                step_index=0,
+                weights=tuple(float(v) for v in json.loads(r["weights_json"])),
+                bias=float(r["bias"]), total_active_weight=float(r["total_active_weight"]),
             )
             for r in rows
         )
